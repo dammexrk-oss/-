@@ -1,0 +1,578 @@
+name: music_player
+description: Music search and player
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  just_audio: ^0.9.36
+  http: ^1.1.0
+  provider: ^6.1.1
+  cupertino_icons: ^1.0.6
+
+flutter:
+  uses-material-design: true import 'package:flutter/material.dart';
+import 'screens/home_screen.dart';
+
+void main() {
+  runApp(const MyApp());
+}
+
+class MyApp extends StatelessWidget {
+  const MyApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Music Player',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData.dark().copyWith(
+        scaffoldBackgroundColor: const Color(0xFF121212),
+        primaryColor: const Color(0xFF1DB954),
+        appBarTheme: const AppBarTheme(
+          backgroundColor: Color(0xFF121212),
+          elevation: 0,
+        ),
+      ),
+      home: const HomeScreen(),
+    );
+  }
+}class Track {
+  final String id;
+  final String title;
+  final String artist;
+  final String? artworkUrl;
+  final String? streamUrl;
+  final String source;
+  final Duration? duration;
+
+  Track({
+    required this.id,
+    required this.title,
+    required this.artist,
+    this.artworkUrl,
+    this.streamUrl,
+    required this.source,
+    this.duration,
+  });
+}import 'dart:convert';
+import 'package:http/http.dart' as http;
+import '../models/track.dart';
+
+class JamendoService {
+  static const String clientId = '8d343d2c';
+
+  Future<List<Track>> search(String query) async {
+    if (query.trim().isEmpty) return [];
+    final uri = Uri.parse(
+      'https://api.jamendo.com/v3.0/tracks/?client_id=$clientId'
+      '&format=json&limit=20&search=${Uri.encodeComponent(query)}'
+      '&audioformat=mp32',
+    );
+    try {
+      final res = await http.get(uri);
+      if (res.statusCode != 200) return [];
+      final data = jsonDecode(res.body);
+      final results = data['results'] as List? ?? [];
+      return results.map((r) {
+        return Track(
+          id: 'jam_${r['id']}',
+          title: r['name'] ?? 'Unknown',
+          artist: r['artist_name'] ?? 'Unknown',
+          artworkUrl: r['image'],
+          streamUrl: r['audio'],
+          source: 'Jamendo',
+          duration: Duration(seconds: r['duration'] ?? 0),
+        );
+      }).toList();
+    } catch (e) {
+      return [];
+    }
+  }
+}import 'dart:convert';
+import 'package:http/http.dart' as http;
+import '../models/track.dart';
+
+class AudiusService {
+  String? _host;
+
+  Future<String?> _getHost() async {
+    if (_host != null) return _host;
+    try {
+      final res = await http.get(Uri.parse('https://api.audius.co'));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body);
+        final list = data['data'] as List?;
+        if (list != null && list.isNotEmpty) {
+          _host = list.first.toString();
+          return _host;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<List<Track>> search(String query) async {
+    if (query.trim().isEmpty) return [];
+    final host = await _getHost();
+    if (host == null) return [];
+    final uri = Uri.parse(
+      '$host/v1/tracks/search?query=${Uri.encodeComponent(query)}&limit=20',
+    );
+    try {
+      final res = await http.get(uri);
+      if (res.statusCode != 200) return [];
+      final data = jsonDecode(res.body);
+      final results = data['data'] as List? ?? [];
+      return results.map((r) {
+        final id = r['id'].toString();
+        return Track(
+          id: 'aud_$id',
+          title: r['title'] ?? 'Unknown',
+          artist: r['user']?['name'] ?? 'Unknown',
+          artworkUrl: r['artwork']?['480x480'],
+          streamUrl: '$host/v1/tracks/$id/stream',
+          source: 'Audius',
+          duration: Duration(seconds: r['duration'] ?? 0),
+        );
+      }).toList();
+    } catch (e) {
+      return [];
+    }
+  }
+}import 'dart:convert';
+import 'package:http/http.dart' as http;
+import '../models/track.dart';
+
+class RadioService {
+  Future<List<Track>> search(String query) async {
+    if (query.trim().isEmpty) return [];
+    final uri = Uri.parse(
+      'https://de1.api.radio-browser.info/json/stations/search'
+      '?name=${Uri.encodeComponent(query)}&limit=20&hidebroken=true',
+    );
+    try {
+      final res = await http.get(uri);
+      if (res.statusCode != 200) return [];
+      final list = jsonDecode(res.body) as List;
+      return list.map((r) {
+        return Track(
+          id: 'rad_${r['stationuuid']}',
+          title: r['name'] ?? 'Radio',
+          artist: r['country'] ?? 'Radio',
+          artworkUrl: r['favicon'],
+          streamUrl: r['url_resolved'] ?? r['url'],
+          source: 'Radio',
+        );
+      }).toList();
+    } catch (e) {
+      return [];
+    }
+  }
+}import '../models/track.dart';
+import 'jamendo_service.dart';
+import 'audius_service.dart';
+import 'radio_service.dart';
+
+class SearchService {
+  final _jamendo = JamendoService();
+  final _audius = AudiusService();
+  final _radio = RadioService();
+
+  Future<List<Track>> searchAll(String query) async {
+    final results = await Future.wait([
+      _jamendo.search(query),
+      _audius.search(query),
+      _radio.search(query),
+    ]);
+    return [
+      ...results[0],
+      ...results[1],
+      ...results[2],
+    ];
+  }
+}import 'package:flutter/foundation.dart';
+import 'package:just_audio/just_audio.dart';
+import '../models/track.dart';
+
+class PlayerService extends ChangeNotifier {
+  final AudioPlayer player = AudioPlayer();
+  Track? currentTrack;
+  bool isPlaying = false;
+  bool isLoading = false;
+
+  PlayerService() {
+    player.playerStateStream.listen((state) {
+      isPlaying = state.playing;
+      notifyListeners();
+    });
+  }
+
+  Future<void> play(Track track) async {
+    if (track.streamUrl == null) return;
+    currentTrack = track;
+    isLoading = true;
+    notifyListeners();
+    try {
+      await player.setUrl(track.streamUrl!);
+      await player.play();
+    } catch (e) {
+      debugPrint('Play error: $e');
+    }
+    isLoading = false;
+    notifyListeners();
+  }
+
+  Future<void> togglePlay() async {
+    if (player.playing) {
+      await player.pause();
+    } else {
+      await player.play();
+    }
+  }
+
+  Future<void> stop() async {
+    await player.stop();
+    currentTrack = null;
+    notifyListeners();
+  }
+}import 'package:flutter/material.dart';
+import '../models/track.dart';
+
+class TrackTile extends StatelessWidget {
+  final Track track;
+  final VoidCallback onTap;
+  final bool isCurrent;
+
+  const TrackTile({
+    super.key,
+    required this.track,
+    required this.onTap,
+    this.isCurrent = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return ListTile(
+      leading: ClipRRect(
+        borderRadius: BorderRadius.circular(6),
+        child: SizedBox(
+          width: 50,
+          height: 50,
+          child: track.artworkUrl != null
+              ? Image.network(
+                  track.artworkUrl!,
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, __, ___) => _placeholder(),
+                )
+              : _placeholder(),
+        ),
+      ),
+      title: Text(
+        track.title,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          color: isCurrent ? const Color(0xFF1DB954) : Colors.white,
+          fontWeight: isCurrent ? FontWeight.bold : FontWeight.normal,
+        ),
+      ),
+      subtitle: Text(
+        '${track.artist} • ${track.source}',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(color: Colors.white60, fontSize: 12),
+      ),
+      trailing: isCurrent
+          ? const Icon(Icons.graphic_eq, color: Color(0xFF1DB954))
+          : null,
+      onTap: onTap,
+    );
+  }
+
+  Widget _placeholder() {
+    return Container(
+      color: Colors.white12,
+      child: const Icon(Icons.music_note, color: Colors.white54),
+    );
+  }
+}import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import '../services/player_service.dart';
+import 'search_screen.dart';
+import 'player_screen.dart';
+
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({super.key});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  int _tab = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    return ChangeNotifierProvider(
+      create: (_) => PlayerService(),
+      child: Builder(
+        builder: (context) {
+          final player = context.watch<PlayerService>();
+          return Scaffold(
+            body: IndexedStack(
+              index: _tab,
+              children: const [
+                SearchScreen(),
+                PlayerScreen(),
+              ],
+            ),
+            bottomNavigationBar: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (player.currentTrack != null)
+                  _MiniPlayer(player: player, onTap: () => setState(() => _tab = 1)),
+                NavigationBar(
+                  selectedIndex: _tab,
+                  onDestinationSelected: (i) => setState(() => _tab = i),
+                  destinations: const [
+                    NavigationDestination(
+                      icon: Icon(Icons.search),
+                      label: 'Поиск',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.play_circle),
+                      label: 'Плеер',
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _MiniPlayer extends StatelessWidget {
+  final PlayerService player;
+  final VoidCallback onTap;
+  const _MiniPlayer({required this.player, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final t = player.currentTrack!;
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        height: 60,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        color: const Color(0xFF1E1E1E),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(t.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 13)),
+                  Text(t.artist,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 11, color: Colors.white60)),
+                ],
+              ),
+            ),
+            IconButton(
+              icon: Icon(
+                player.isPlaying ? Icons.pause : Icons.play_arrow,
+                color: const Color(0xFF1DB954),
+                size: 32,
+              ),
+              onPressed: player.togglePlay,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import '../models/track.dart';
+import '../services/search_service.dart';
+import '../services/player_service.dart';
+import '../widgets/track_tile.dart';
+
+class SearchScreen extends StatefulWidget {
+  const SearchScreen({super.key});
+
+  @override
+  State<SearchScreen> createState() => _SearchScreenState();
+}
+
+class _SearchScreenState extends State<SearchScreen> {
+  final _ctrl = TextEditingController();
+  final _service = SearchService();
+  List<Track> _results = [];
+  bool _loading = false;
+  bool _searched = false;
+
+  Future<void> _search() async {
+    final q = _ctrl.text.trim();
+    if (q.isEmpty) return;
+    setState(() {
+      _loading = true;
+      _searched = true;
+    });
+    final r = await _service.searchAll(q);
+    if (!mounted) return;
+    setState(() {
+      _results = r;
+      _loading = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final player = context.watch<PlayerService>();
+    return Scaffold(
+      appBar: AppBar(title: const Text('Поиск музыки')),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: TextField(
+              controller: _ctrl,
+              decoration: InputDecoration(
+                hintText: 'Название трека или исполнитель',
+                prefixIcon: const Icon(Icons.search),
+                suffixIcon: IconButton(
+                  icon: const Icon(Icons.arrow_forward),
+                  onPressed: _search,
+                ),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(30),
+                ),
+              ),
+              onSubmitted: (_) => _search(),
+            ),
+          ),
+          if (_loading) const LinearProgressIndicator(),
+          if (_searched && !_loading && _results.isEmpty)
+            const Padding(
+              padding: EdgeInsets.all(32),
+              child: Text('Ничего не найдено',
+                  style: TextStyle(color: Colors.white60)),
+            ),
+          Expanded(
+            child: ListView.builder(
+              itemCount: _results.length,
+              itemBuilder: (context, i) {
+                final t = _results[i];
+                return TrackTile(
+                  track: t,
+                  isCurrent: player.currentTrack?.id == t.id,
+                  onTap: () => player.play(t),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import '../services/player_service.dart';
+
+class PlayerScreen extends StatelessWidget {
+  const PlayerScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final player = context.watch<PlayerService>();
+    final t = player.currentTrack;
+
+    if (t == null) {
+      return const Scaffold(
+        body: Center(
+          child: Text('Ничего не играет',
+              style: TextStyle(color: Colors.white60, fontSize: 18)),
+        ),
+      );
+    }
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Сейчас играет')),
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: SizedBox(
+                  width: 280,
+                  height: 280,
+                  child: t.artworkUrl != null
+                      ? Image.network(
+                          t.artworkUrl!,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, __, ___) => _placeholder(),
+                        )
+                      : _placeholder(),
+                ),
+              ),
+              const SizedBox(height: 32),
+              Text(
+                t.title,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                    fontSize: 22, fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                t.artist,
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontSize: 16, color: Colors.white60),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                t.source,
+                style: const TextStyle(fontSize: 12, color: Colors.white38),
+              ),
+              const SizedBox(height: 32),
+              IconButton(
+                iconSize: 80,
+                icon: Icon(
+                  player.isPlaying
+                      ? Icons.pause_circle_filled
+                      : Icons.play_circle_filled,
+                  color: const Color(0xFF1DB954),
+                ),
+                onPressed: player.togglePlay,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _placeholder() {
+    return Container(
+      color: Colors.white12,
+      child: const Icon(Icons.music_note, size: 120, color: Colors.white24),
+    );
+  }
+}
